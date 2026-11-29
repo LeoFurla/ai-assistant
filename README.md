@@ -15,11 +15,13 @@ A self-hosted AI assistant for the **ACRIS plugin ecosystem** (Shopware 6). One 
 
 ## Features
 
+- **Model loading** (`/api/models*`) — dropdown of all models the llama.cpp router discovers (`--models-dir`), explicit **Load**/**Unload** buttons, SSE-driven progress bar with polling fallback and a 180 s timeout, status pill for `backend offline` / `none loaded` / `loading` / `loaded` / `failed`. Requires direct `LLM_URL`; with Open WebUI routing the card shows "management unavailable". Warm-up on page load is behind an `AUTO_WARM` constant (off by default).
 - **Text autocomplete** (`/api/complete`) — the model *continues* the text you're typing (prefill-style), with model pre-warming on page load
 - **Plugin matching** (`/api/plugins`) — given a task description, the model first rewrites it into short bilingual (EN/DE) keyword phrases, a BM25 search over the catalog picks the candidate plugins, and the model picks the best 1–3
 - **Feature check** (`/api/feature-check`) — "does a plugin do X?" against the ~28k-token feature catalog: BM25 keyword shortlist first (GPU-free), quick LLM pass, then an optional deep reasoning pass with hard token/time limits; answers are structured (exists / partial / none + plugin + evidence)
 - **Translations** (`/api/translate`) — translate plugin texts across ~12 languages (DE, EN, NL, FR, ES, FI, NO-Nynorsk, SV, CS, PT, …)
 - **Status** (`/api/status`) — model, KB document count, catalog size, available languages
+- All inference endpoints run on the **UI-selected model** (`model` field on every request; the server whitelist-validates it against the router list)
 
 ## Project layout
 
@@ -48,9 +50,9 @@ compose.yml       node:22-alpine container; mounts only server.js/public/catalog
 
 | Var | Meaning |
 |---|---|
-| `LLM_URL` | Direct OpenAI-compatible endpoint (recommended) |
+| `LLM_URL` | Direct OpenAI-compatible endpoint (recommended; also enables model management via the llama.cpp router API) |
 | `OPENWEBUI_URL` / `_API_KEY` / `_EMAIL`+`_PASSWORD` | Optional: route the LLM through Open WebUI when `LLM_URL` is not set |
-| `LLM_MODEL` / `FEATURE_MODEL` | Model names (feature check needs a big context, ~131k configured) |
+| `LLM_MODEL` | Default model selection only — the UI Model card picks the actual model for every request |
 | `KB_TOP_K` | How many catalog documents the local keyword search hands to the plugin matcher |
 | `FEATURE_THINKING` | `0` disables the deep reasoning pass of the feature check |
 | `FEATURE_SHORTLIST` | How many plugins the keyword pre-filter hands to the model (0 = whole catalog) |
@@ -60,6 +62,7 @@ compose.yml       node:22-alpine container; mounts only server.js/public/catalog
 ## Notes
 
 - No npm dependencies — `package.json` exists only for tooling metadata; there is nothing to `npm install`.
+- Model management needs llama.cpp **router mode** (`llama-server` with `--models-dir`, as in the homelab `llama-backend`): the feature-check catalog prompt is ~28k tokens, so the dropdown shows each model's preset ctx-size as a badge.
 - The knowledge base is a BM25 index built in memory from `catalog/` on first use — the catalog folder is the single source of truth. Edit the files, restart the container. Plugin matching additionally asks the LLM to rewrite the requirement into bilingual keyword phrases, so English queries match the German catalog entries (the keyword-world equivalent of semantic search).
 - When `LLM_URL` is not set, the server keeps the Open WebUI session token in memory and renews it on 401s.
 - `.env` is gitignored and contains live credentials — never commit it. It is also deliberately **not** mounted into the container (only `server.js`, `public/` and `catalog/` are, read-only); the app gets its config via `env_file`.

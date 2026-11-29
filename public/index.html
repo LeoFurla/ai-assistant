@@ -96,6 +96,16 @@
     .chips { display: flex; flex-wrap: wrap; gap: 6px; }
     .chip { font-size: 12px; padding: 2px 8px; border-radius: 4px; background: var(--accent-soft); color: var(--accent-text); }
 
+    /* Model management (0.5.0) */
+    .model-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .model-row + .model-row { margin-top: 10px; }
+    .model-row select { flex: 1 1 200px; min-width: 0; }
+    .progress { flex: 1 1 140px; height: 8px; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; background: var(--bg); }
+    .progress i { display: block; height: 100%; width: 0; background: var(--brand-green); transition: width .4s; }
+    .progress.err i { background: var(--bad); }
+    .progress.indet i { animation: model-pulse 1.1s ease-in-out infinite alternate; }
+    @keyframes model-pulse { from { opacity: .35; } to { opacity: 1; } }
+
     .fc-input {
         width: 100%; min-height: 64px; resize: vertical; font: 13px/1.5 var(--sans); color: var(--text);
         background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; outline: none;
@@ -167,6 +177,21 @@
 
     <aside>
         <div class="card">
+            <h2 class="split">Model <span class="empty" id="model-state"></span></h2>
+            <div class="body">
+                <div class="model-row">
+                    <select id="model-select" aria-label="LLM model"></select>
+                    <button id="model-load">Load model</button>
+                    <button class="sec" id="model-unload">Unload</button>
+                </div>
+                <div class="model-row">
+                    <div class="progress" id="model-progress" hidden><i id="model-progress-fill"></i></div>
+                    <span class="empty" id="model-info"></span>
+                </div>
+            </div>
+        </div>
+
+        <div class="card">
             <h2 class="split">Feature check <span class="empty" id="fc-catalog"></span></h2>
             <div class="body">
                 <textarea class="fc-input" id="fc-input" placeholder="Describe a feature, e.g. &quot;Reminder email for abandoned carts&quot;"></textarea>
@@ -235,12 +260,21 @@
     const requirementOf = (line) => line.split('->')[0].replace(/^\s*[-*\d.)]+\s*/, '').trim();
 
     async function post(url, body, signal) {
-        const res = await fetch(url, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || res.status);
-        return data;
+        appBusy++;
+        renderModelCard();
+        try {
+            const res = await fetch(url, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                // Every inference call carries the selected model (router mode requires the model field).
+                body: JSON.stringify({ model: chosenModel(), ...body }), signal,
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || res.status);
+            return data;
+        } finally {
+            appBusy--;
+            renderModelCard();
+        }
     }
 
     // ---------------------------------------------------------------- ghost rendering
@@ -497,7 +531,7 @@
             const res = await fetch('api/translate', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text, target: lang }),
+                body: JSON.stringify({ text, target: lang, model: chosenModel() }),
                 signal: ctrl.signal,
             });
             const reader = res.body.getReader();
@@ -661,12 +695,203 @@
         }
     });
 
+    // ---------------------------------------------------------------- model management (0.5.0)
+    // Explicit Load/Unload via the llama.cpp router, proxied by server.js.
+    // AUTO_WARM mirrors server.js: true revives the old page-load background warm-up.
+    const AUTO_WARM = false;
+    const MODEL_LOAD_TIMEOUT_MS = 180000;
+    let modelInfo = { online: false, management: false, defaultModel: '', models: [] };
+    let modelSelected = store.get('aa-model', '');
+    let modelLoadDeadline = 0;
+    let modelSse = null;
+    let modelPoll = null;
+    let appBusy = 0;
+
+    // Page-load placeholder: loop ".", "..", "..." in the pill and card until the first real state arrives.
+    let modelStateKnown = false;
+    let dotN = 0;
+    const dotsTimer = setInterval(() => {
+        if (modelStateKnown) { clearInterval(dotsTimer); return; }
+        dotN = dotN % 3 + 1;
+        const dots = '.'.repeat(dotN);
+        $('pill-model').textContent = 'model: ' + dots;
+        $('model-state').textContent = dots;
+    }, 500);
+
+    const chosenModel = () => $('model-select').value || undefined;
+    const modelById = (id) => modelInfo.models.find((m) => m.id === id) || null;
+    const modelWithStatus = (s) => modelInfo.models.find((m) => m.status === s) || null;
+
+    async function refreshModels() {
+        const prevList = modelInfo.models;
+        try {
+            const res = await fetch('api/models');
+            modelInfo = await res.json(); // a 502 also carries { online:false, models:[...] }
+        } catch {
+            modelInfo = { ...modelInfo, online: false };
+        }
+        // Polling must not erase the SSE progress of a model that is still loading.
+        for (const m of modelInfo.models) {
+            const prev = prevList.find((p) => p.id === m.id);
+            if (prev && prev.progressValue != null && m.status === 'loading') {
+                m.progressValue = prev.progressValue;
+                m.progressStage = prev.progressStage;
+            }
+        }
+        modelStateKnown = true; // first real state arrived: stop the ". .. ..." placeholder
+        renderModelCard();
+    }
+
+    function startModelPoll() { if (!modelPoll) modelPoll = setInterval(refreshModels, 2000); }
+    function stopModelPoll() { if (modelPoll) { clearInterval(modelPoll); modelPoll = null; } }
+
+    function renderModelCard() {
+        const sel = $('model-select');
+        const loaded = modelWithStatus('loaded');
+        const loading = modelWithStatus('loading');
+        const offline = !modelInfo.online;
+        const noMgmt = !modelInfo.management;
+
+        const sig = modelInfo.models.map((m) => `${m.id}:${m.status}:${m.failed}`).join('|');
+        if (sel.dataset.sig !== sig) {
+            sel.dataset.sig = sig;
+            sel.replaceChildren();
+            for (const m of modelInfo.models) {
+                const badges = [m.ctx ? m.ctx + ' ctx' : '', m.vision ? 'vision' : '', m.status === 'loaded' ? 'loaded' : '', m.failed ? 'failed' : ''].filter(Boolean);
+                sel.add(new Option(m.id + (badges.length ? ` (${badges.join(', ')})` : ''), m.id));
+            }
+        }
+        const wanted = (sel.value && modelById(sel.value)) ? sel.value
+            : (loading || loaded || modelById(modelSelected) || modelById(modelInfo.defaultModel) || {}).id || '';
+        if (wanted) sel.value = wanted;
+
+        // Loading a model evicts the current one (models-max 1) — never mid-request.
+        $('model-load').disabled = offline || noMgmt || !!loading || appBusy > 0;
+        $('model-unload').disabled = offline || noMgmt || !loaded || !!loading || appBusy > 0;
+
+        const pill = $('pill-model');
+        const state = $('model-state');
+        const info = $('model-info');
+        const prog = $('model-progress');
+        const fill = $('model-progress-fill');
+
+        if (offline) {
+            pill.textContent = 'model: backend offline';
+            pill.className = 'pill bad';
+            state.textContent = 'backend offline';
+            info.textContent = '';
+            prog.hidden = true;
+            stopModelPoll();
+            return;
+        }
+        if (noMgmt) {
+            pill.textContent = 'model: ' + (modelInfo.defaultModel || 'server default');
+            pill.className = 'pill';
+            state.textContent = 'management unavailable';
+            info.textContent = 'set LLM_URL (direct llama.cpp) to enable model loading here';
+            prog.hidden = true;
+            return;
+        }
+        if (loading) {
+            const pct = typeof loading.progressValue === 'number' ? Math.round(loading.progressValue * 100) : -1;
+            const timedOut = modelLoadDeadline && Date.now() > modelLoadDeadline;
+            pill.textContent = `model: loading ${loading.id}${pct >= 0 ? ' ' + pct + '%' : ' ...'}`;
+            pill.className = 'pill';
+            state.textContent = 'loading';
+            prog.hidden = false;
+            prog.className = 'progress' + (timedOut ? ' err' : pct < 0 ? ' indet' : '');
+            fill.style.width = timedOut ? '100%' : pct < 0 ? '40%' : pct + '%';
+            info.textContent = timedOut
+                ? 'load timed out (180 s) — likely out of VRAM; another engine may hold the GPUs'
+                : loading.progressStage ? 'stage: ' + loading.progressStage : 'loading model ...';
+            startModelPoll();
+            return;
+        }
+        modelLoadDeadline = 0;
+        stopModelPoll();
+        if (loaded) {
+            pill.textContent = 'model: ' + loaded.id;
+            pill.className = 'pill ok';
+            state.textContent = 'loaded';
+        } else {
+            pill.textContent = 'model: none loaded';
+            pill.className = 'pill';
+            state.textContent = 'no model loaded';
+        }
+        const failed = modelInfo.models.filter((m) => m.failed);
+        info.textContent = failed.length
+            ? 'failed: ' + failed.map((m) => m.id + (m.exitCode != null ? ' (exit ' + m.exitCode + ')' : '')).join(', ')
+            : '';
+        prog.hidden = true;
+    }
+
+    function openModelSse() {
+        if (modelSse || !modelInfo.management) return;
+        modelSse = new EventSource('api/models/sse'); // EventSource reconnects on its own
+        const handle = (raw) => {
+            let d;
+            try { d = JSON.parse(raw); } catch { return; }
+            const id = d.model || d.id;
+            if (!id) return;
+            let m = modelById(id);
+            if (!m) {
+                m = { id, status: 'unknown', failed: false, exitCode: null, ctx: null, vision: false };
+                modelInfo.models.push(m);
+            }
+            const st = d.status;
+            if (st && typeof st === 'object') {
+                m.status = st.value || m.status;
+                m.failed = st.failed === true;
+                m.exitCode = st.exit_code ?? m.exitCode;
+            } else if (typeof st === 'string') {
+                m.status = st;
+            }
+            if (d.progress && typeof d.progress.value === 'number') {
+                m.progressValue = d.progress.value;
+                m.progressStage = d.progress.current || '';
+            }
+            renderModelCard();
+        };
+        ['model_status', 'status_change', 'model_data'].forEach((name) => modelSse.addEventListener(name, (e) => handle(e.data)));
+        modelSse.onmessage = (e) => handle(e.data);
+    }
+
+    $('model-load').onclick = async () => {
+        const id = chosenModel();
+        if (!id) return;
+        $('model-info').textContent = '';
+        try {
+            await post('api/models/load', { model: id });
+            modelLoadDeadline = Date.now() + MODEL_LOAD_TIMEOUT_MS;
+            modelSelected = id;
+            store.set('aa-model', id);
+            startModelPoll();
+            renderModelCard();
+        } catch (e) {
+            $('model-info').textContent = e.message;
+        }
+    };
+    $('model-unload').onclick = async () => {
+        const id = chosenModel();
+        if (!id) return;
+        $('model-info').textContent = '';
+        try {
+            await post('api/models/unload', { model: id });
+            await refreshModels();
+        } catch (e) {
+            $('model-info').textContent = e.message;
+        }
+    };
+    $('model-select').onchange = () => {
+        modelSelected = $('model-select').value;
+        store.set('aa-model', modelSelected);
+        renderModelCard();
+    };
+
     // ---------------------------------------------------------------- status + knowledge base
     async function loadStatus() {
         try {
             const s = await (await fetch('api/status')).json();
-            $('pill-model').textContent = 'model: ' + s.model;
-            $('pill-model').className = 'pill ok';
             const k = $('pill-kb');
             k.textContent = s.kb ? 'knowledge base: ' + s.kb.count + ' docs' : 'knowledge base: error';
             k.className = 'pill ' + (s.kb ? 'ok' : 'bad');
@@ -693,8 +918,13 @@
     render();
     updateChips();
     loadStatus();
-    // Coming back to the tab reloads the model in the background (it is unloaded after 5 idle minutes).
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) loadStatus(); });
+    refreshModels().then(openModelSse);
+    // Since 0.5.0 models are loaded explicitly (Model card); AUTO_WARM revives the old background reload.
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        if (AUTO_WARM) loadStatus();
+        refreshModels();
+    });
 })();
 </script>
 </body>
