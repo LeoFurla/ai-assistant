@@ -6,7 +6,7 @@ name: ai-assistant
 
 services:
   ai-assistant:
-    image: node:20-alpine
+    image: node:22-alpine
     container_name: ai-assistant
     restart: unless-stopped
     working_dir: /app
@@ -15,7 +15,9 @@ services:
     env_file: .env
 
     volumes:
-      - ./:/app:ro
+      - ./server.js:/app/server.js:ro
+      - ./public:/app/public:ro
+      - ./catalog:/app/catalog:ro
 
     networks: [ai]
 

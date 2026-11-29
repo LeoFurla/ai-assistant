@@ -2,6 +2,16 @@
 
 All notable changes to the AI Assistant are documented here.
 
+## [0.4.1] - 2026-07-27
+
+### Fixed
+- **Request body cap:** POST bodies larger than `MAX_BODY_BYTES` (default 64 KB) are rejected with 413 instead of being buffered without limit (memory DoS guard).
+- **Sanitized error responses:** upstream LLM failures now return a generic `internal error` to clients; the full detail (backend host, status, response excerpt) is only written to the server log. `/api/status` catalog errors and translate stream errors likewise no longer leak internal paths or upstream messages.
+
+### Changed
+- **Hardened container mount:** the container now bind-mounts only `server.js`, `public/` and `catalog/` read-only instead of the whole project folder — `.env` and `.git` are no longer inside the container.
+- **Base image:** `node:20-alpine` (end of life) → `node:22-alpine`.
+
 ## [0.4.0] - 2026-10-18
 
 ### Changed
