@@ -55,6 +55,7 @@ compose.yml       node:20-alpine container, env_file .env, on the external "ai" 
 | `FEATURE_THINKING` | `0` disables the deep reasoning pass of the feature check |
 | `FEATURE_SHORTLIST` | How many plugins the keyword pre-filter hands to the model (0 = whole catalog) |
 | `FEATURE_DEEP_TIMEOUT_S` / `FEATURE_DEEP_MAX_TOKENS` | Hard limits for the deep pass |
+| `MAX_BODY_BYTES` | Max accepted POST body size in bytes (default 65536, overflow → 413) |
 
 ## Notes
 

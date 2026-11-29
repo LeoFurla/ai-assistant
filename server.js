@@ -34,6 +34,8 @@ const FEATURE_DEEP_MAX_TOKENS = Number(process.env.FEATURE_DEEP_MAX_TOKENS || 16
 const FEATURE_DEEP_TIMEOUT_MS = Number(process.env.FEATURE_DEEP_TIMEOUT_S || 120) * 1000;
 // Search first, then AI: how many plugins the keyword search hands to the model. 0 = always the whole catalog.
 const FEATURE_SHORTLIST = Number(process.env.FEATURE_SHORTLIST ?? 25);
+// Max accepted POST body size. Actual payloads are tiny (feature text is capped at 1000 chars), so this only guards against memory DoS.
+const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 64 * 1024);
 
 // ACRIS pages often name Shopware features differently than merchants do. The model needs these bridges.
 const FEATURE_GLOSSARY = 'Terms that mean the same in this catalog: '
@@ -103,7 +105,12 @@ async function llmRequest(messages, opts, signal) {
     const res = LLM_URL
         ? await fetch(`${LLM_URL}/chat/completions`, init)
         : await owuiFetch(`${OWUI_URL}/api/chat/completions`, init);
-    if (!res.ok) throw new Error(`LLM -> ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    if (!res.ok) {
+        // Upstream details (host, status, body) stay in the server log only (see e.detail in the error handler).
+        const e = new Error('LLM backend request failed');
+        e.detail = `LLM -> ${res.status}: ${(await res.text()).slice(0, 300)}`;
+        throw e;
+    }
     return res;
 }
 
@@ -688,7 +695,14 @@ function send(res, status, payload) {
 
 async function readJson(req) {
     let raw = '';
-    for await (const chunk of req) raw += chunk;
+    for await (const chunk of req) {
+        raw += chunk;
+        if (raw.length > MAX_BODY_BYTES) {
+            const e = new Error('request body too large');
+            e.status = 413;
+            throw e;
+        }
+    }
     return raw ? JSON.parse(raw) : {};
 }
 
@@ -715,12 +729,14 @@ const server = http.createServer(async (req, res) => {
             try {
                 status.kb = { name: 'catalog (local)', count: loadKb().index.length };
             } catch (e) {
-                status.kbError = e.message;
+                console.error('kb load failed:', e.message);
+                status.kbError = 'knowledge base unavailable (see server logs)';
             }
             try {
                 status.featureCatalog = { count: loadFeatureCatalog().plugins.length, date: FEATURE_CATALOG_DATE, model: FEATURE_MODEL, deep: FEATURE_THINKING };
             } catch (e) {
-                status.featureCatalogError = e.message;
+                console.error('feature catalog load failed:', e.message);
+                status.featureCatalogError = 'feature catalog unavailable (see server logs)';
             }
             return send(res, 200, status);
         }
@@ -752,7 +768,10 @@ const server = http.createServer(async (req, res) => {
             try {
                 if (text.trim()) await translate(text, target, res, signal);
             } catch (e) {
-                if (e.name !== 'AbortError') res.write(`\n[error] ${e.message}`);
+                if (e.name !== 'AbortError') {
+                    console.error('translate failed:', e.detail || e.message || e);
+                    res.write('\n[error] upstream request failed');
+                }
             }
             return res.end();
         }
@@ -760,8 +779,9 @@ const server = http.createServer(async (req, res) => {
         send(res, 404, { error: 'not found' });
     } catch (e) {
         if (e.name === 'AbortError') return;
-        console.error(e);
-        if (!res.headersSent) send(res, 500, { error: e.message });
+        // Full detail (including upstream host/status) only ever reaches the server log.
+        console.error(e.detail || e);
+        if (!res.headersSent) send(res, e.status || 500, { error: e.status === 413 ? 'request body too large' : 'internal error' });
     }
 });
 
