@@ -23,8 +23,6 @@ const CATALOG_DIR = process.env.CATALOG_DIR || path.join(__dirname, 'catalog');
 // Feature check: tab-separated plugin catalog with features, scraped from acris.at and the Shopware Store.
 const FEATURE_CATALOG = process.env.FEATURE_CATALOG || path.join(CATALOG_DIR, 'acris-features.tsv');
 const FEATURE_CATALOG_DATE = process.env.FEATURE_CATALOG_DATE || '2026-10-11';
-// The catalog prompt is about 28k tokens, so the model needs a large context (Qwen3.5-9B is configured with 131k).
-const FEATURE_MODEL = process.env.FEATURE_MODEL || 'Qwen3.5-9B-Q4_K_M';
 // The deep check (reasoning) runs only when the quick answer is not a verified "exists"; FEATURE_THINKING=0 turns it off.
 const FEATURE_THINKING = process.env.FEATURE_THINKING !== '0';
 // Room for reasoning plus the JSON answer. The prompt is ~28k tokens; 16k more still fits the 131k context.
@@ -36,6 +34,12 @@ const FEATURE_DEEP_TIMEOUT_MS = Number(process.env.FEATURE_DEEP_TIMEOUT_S || 120
 const FEATURE_SHORTLIST = Number(process.env.FEATURE_SHORTLIST ?? 25);
 // Max accepted POST body size. Actual payloads are tiny (feature text is capped at 1000 chars), so this only guards against memory DoS.
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 64 * 1024);
+// Model management (since 0.5.0): the UI picks ONE model for all endpoints via the llama.cpp router API.
+// The feature-check catalog prompt is ~28k tokens, so small-context models show a badge in the dropdown.
+// AUTO_WARM restores the old page-load warm-up behaviour; explicit loading is the default.
+const AUTO_WARM = false;
+// llama.cpp router admin base = LLM_URL without the /v1 suffix. Empty when the LLM is routed through Open WebUI (no model management).
+const ROUTER_BASE = LLM_URL ? LLM_URL.replace(/\/v1\/?$/, '') : '';
 
 // ACRIS pages often name Shopware features differently than merchants do. The model needs these bridges.
 const FEATURE_GLOSSARY = 'Terms that mean the same in this catalog: '
@@ -121,8 +125,10 @@ async function chat(messages, opts, signal) {
 
 // llama.cpp unloads idle models, so the first request after a pause pays the load time.
 // A one-token request when the page opens loads the model before the user starts typing.
+// Since 0.5.0 loading is explicit (UI button); AUTO_WARM revives the old behaviour.
 let warming = null;
 function warmUp() {
+    if (!AUTO_WARM) return;
     if (warming) return;
     warming = chat([{ role: 'user', content: 'Hi' }], { max_tokens: 1 })
         .catch((e) => console.error('warm-up failed:', e.message))
@@ -250,7 +256,7 @@ function sentenceKey(text) {
     return end > 40 ? tail.slice(0, end + 1) : tail.slice(0, Math.floor(tail.length / 40) * 40) || tail;
 }
 
-async function autocomplete(before, signal) {
+async function autocomplete(before, signal, model = LLM_MODEL) {
     let notes = [];
     try {
         notes = await retrieve(sentenceKey(before), 3);
@@ -270,7 +276,7 @@ async function autocomplete(before, signal) {
         { role: 'system', content: system },
         { role: 'user', content: 'Continue my text.' },
         { role: 'assistant', content: prefix },
-    ], { max_tokens: 32, temperature: 0.3, stop: ['\n\n'] }, signal);
+    ], { model, max_tokens: 32, temperature: 0.3, stop: ['\n\n'] }, signal);
 
     if (out.startsWith(prefix)) out = out.slice(prefix.length);
     else if (out.startsWith(prefix.trimEnd())) out = out.slice(prefix.trimEnd().length);
@@ -287,7 +293,7 @@ function parsePlugin(doc) {
 // The index matches words, not meaning: the requirement is first rewritten by the model into a few
 // short keyword phrases in English and German (the catalog is bilingual). This is the keyword-world
 // equivalent of a semantic search, and it is what makes English queries find the German catalog entries.
-async function expandRequirement(requirement, signal) {
+async function expandRequirement(requirement, signal, model = LLM_MODEL) {
     const answer = await chat([
         {
             role: 'system',
@@ -296,14 +302,14 @@ async function expandRequirement(requirement, signal) {
                 + 'mixing English and German. No full sentences, no explanations, only the phrases, comma separated.',
         },
         { role: 'user', content: requirement },
-    ], { max_tokens: 120, temperature: 0 }, signal);
+    ], { model, max_tokens: 120, temperature: 0 }, signal);
     return answer.trim();
 }
 
-async function suggestPlugins(requirement, signal) {
+async function suggestPlugins(requirement, signal, model = LLM_MODEL) {
     let expanded = '';
     try {
-        expanded = await expandRequirement(requirement, signal);
+        expanded = await expandRequirement(requirement, signal, model);
     } catch {}
     const candidates = [];
     for (const doc of retrieve(expanded ? `${requirement}, ${expanded}` : requirement, KB_TOP_K)) {
@@ -324,7 +330,7 @@ async function suggestPlugins(requirement, signal) {
             content: 'Candidates:\n' + candidates.map((c) => `- ${c.name}: ${c.label}. ${c.description}`).join('\n')
                 + `\n\nRequirement: ${requirement}`,
         },
-    ], { max_tokens: 40, temperature: 0 }, signal);
+    ], { model, max_tokens: 40, temperature: 0 }, signal);
 
     const picked = answer.split(/[,\n]/)
         .map((s) => s.replace(/[^\w]/g, '').toLowerCase())
@@ -534,7 +540,7 @@ function queueFeatureCheck(task) {
 // Two modes: a quick check (no reasoning, JSON enforced) answers in seconds; the deep check reasons first,
 // which catches features the catalog only implies, but takes a minute or more. The page runs the deep check
 // only when the quick answer is not a verified "exists".
-async function checkFeature(feature, signal, deep = false) {
+async function checkFeature(feature, signal, deep = false, model = LLM_MODEL) {
     const catalog = loadFeatureCatalog();
 
     // Search first: the plugins sharing the most words with the request. If the search finds nothing at all
@@ -581,7 +587,7 @@ async function checkFeature(feature, signal, deep = false) {
             // JSON). The schema allows every field once, with a maximum length. Open WebUI may not pass
             // response_format through, so it is only sent directly.
             answer = await chat(messages, {
-                model: FEATURE_MODEL,
+                model,
                 temperature: 0,
                 max_tokens: 1200,
                 ...(LLM_URL
@@ -595,7 +601,7 @@ async function checkFeature(feature, signal, deep = false) {
             let collected = '';
             try {
                 await chatStream(messages, {
-                    model: FEATURE_MODEL,
+                    model,
                     temperature: 0.6,
                     top_p: 0.95,
                     top_k: 20,
@@ -663,7 +669,7 @@ async function checkFeature(feature, signal, deep = false) {
     };
 }
 
-async function translate(text, target, out, signal) {
+async function translate(text, target, out, signal, model = LLM_MODEL) {
     const run = (language) => chatStream([
         {
             role: 'system',
@@ -673,7 +679,7 @@ async function translate(text, target, out, signal) {
                 + 'Output only the translation, without explanations, quotes or code fences.',
         },
         { role: 'user', content: text },
-    ], { temperature: 0.2, max_tokens: 2048 }, out, signal);
+    ], { model, temperature: 0.2, max_tokens: 2048 }, out, signal);
 
     if (target !== 'all') return run(LANGUAGES[target] || 'English');
     for (const [code, language] of Object.entries(LANGUAGES)) {
@@ -714,6 +720,66 @@ function abortOnClose(res) {
     return ctrl.signal;
 }
 
+// ---------------------------------------------------------------------------
+// Model management: proxy to the llama.cpp router (llama-server with --models-dir).
+// Only available in direct-LLM setups (ROUTER_BASE set); the small TTL cache doubles
+// as the whitelist for every model id forwarded to the router or an inference call.
+// ---------------------------------------------------------------------------
+
+function slimModel(m) {
+    const st = m && typeof m.status === 'object' && m.status ? m.status : { value: m && m.status };
+    const preset = (m && m.preset) || {};
+    return {
+        id: m.id,
+        status: st.value || 'unknown',
+        failed: st.failed === true,
+        exitCode: st.exit_code ?? null,
+        ctx: Number(preset['ctx-size'] || preset.ctx_size || 0) || null,
+        vision: (((m && m.architecture) || {}).input_modalities || []).includes('image'),
+    };
+}
+
+const modelsCache = { at: 0, models: [] };
+async function routerModels(force = false) {
+    if (!ROUTER_BASE) return { management: false, online: false, models: [] };
+    if (!force && Date.now() - modelsCache.at < 5000) return { management: true, online: true, models: modelsCache.models };
+    try {
+        const res = await fetch(`${ROUTER_BASE}/models`);
+        const data = await res.json();
+        // mmproj-*.gguf sidecars must not show up as loadable models.
+        const list = (data.models || data.data || [])
+            .map(slimModel)
+            .filter((m) => m.id && !/^mmproj/i.test(m.id));
+        modelsCache.at = Date.now();
+        modelsCache.models = list;
+        return { management: true, online: true, models: list };
+    } catch (e) {
+        console.error('router model list failed:', e.message);
+        return { management: true, online: false, models: modelsCache.models };
+    }
+}
+
+// Model ids accepted on inference calls: the configured default always, anything else
+// must be on the router whitelist (prevents forwarding arbitrary strings to the backend).
+async function pickModel(requested) {
+    if (!requested || requested === LLM_MODEL) return LLM_MODEL;
+    const { models } = await routerModels();
+    if (models.some((m) => m.id === requested)) return requested;
+    const e = new Error('unknown model');
+    e.status = 400;
+    throw e;
+}
+
+async function routerPost(pathname, body) {
+    const res = await fetch(ROUTER_BASE + pathname, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => null);
+    return { status: res.status, data };
+}
+
 const server = http.createServer(async (req, res) => {
     const p = new URL(req.url, 'http://localhost').pathname;
 
@@ -733,7 +799,7 @@ const server = http.createServer(async (req, res) => {
                 status.kbError = 'knowledge base unavailable (see server logs)';
             }
             try {
-                status.featureCatalog = { count: loadFeatureCatalog().plugins.length, date: FEATURE_CATALOG_DATE, model: FEATURE_MODEL, deep: FEATURE_THINKING };
+                status.featureCatalog = { count: loadFeatureCatalog().plugins.length, date: FEATURE_CATALOG_DATE, deep: FEATURE_THINKING };
             } catch (e) {
                 console.error('feature catalog load failed:', e.message);
                 status.featureCatalogError = 'feature catalog unavailable (see server logs)';
@@ -742,15 +808,15 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (req.method === 'POST' && p === '/api/complete') {
-            const { before = '' } = await readJson(req);
+            const { before = '', model } = await readJson(req);
             if (before.trim().length < 3) return send(res, 200, { completion: '' });
-            return send(res, 200, await autocomplete(before, abortOnClose(res)));
+            return send(res, 200, await autocomplete(before, abortOnClose(res), await pickModel(model)));
         }
 
         if (req.method === 'POST' && p === '/api/plugins') {
-            const { requirement = '' } = await readJson(req);
+            const { requirement = '', model } = await readJson(req);
             if (requirement.trim().length < 4) return send(res, 200, { picked: [], candidates: [] });
-            return send(res, 200, await suggestPlugins(requirement, abortOnClose(res)));
+            return send(res, 200, await suggestPlugins(requirement, abortOnClose(res), await pickModel(model)));
         }
 
         if (req.method === 'POST' && p === '/api/feature-check') {
@@ -758,15 +824,16 @@ const server = http.createServer(async (req, res) => {
             const feature = String(body.feature || '').trim();
             if (feature.length < 4) return send(res, 400, { error: 'Describe the feature in a few words.' });
             const deep = body.deep === true && FEATURE_THINKING;
-            return send(res, 200, await checkFeature(feature.slice(0, 1000), abortOnClose(res), deep));
+            return send(res, 200, await checkFeature(feature.slice(0, 1000), abortOnClose(res), deep, await pickModel(body.model)));
         }
 
         if (req.method === 'POST' && p === '/api/translate') {
-            const { text = '', target = 'en-GB' } = await readJson(req);
+            const { text = '', target = 'en-GB', model } = await readJson(req);
             const signal = abortOnClose(res);
+            const picked = await pickModel(model);
             res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' });
             try {
-                if (text.trim()) await translate(text, target, res, signal);
+                if (text.trim()) await translate(text, target, res, signal, picked);
             } catch (e) {
                 if (e.name !== 'AbortError') {
                     console.error('translate failed:', e.detail || e.message || e);
@@ -776,12 +843,72 @@ const server = http.createServer(async (req, res) => {
             return res.end();
         }
 
+        // --- model management (llama.cpp router proxy, 0.5.0) ---
+        if (req.method === 'GET' && p === '/api/models') {
+            const r = await routerModels(true);
+            return send(res, r.online ? 200 : 502, {
+                online: r.online,
+                management: r.management,
+                defaultModel: LLM_MODEL,
+                models: r.models,
+            });
+        }
+
+        if (req.method === 'POST' && (p === '/api/models/load' || p === '/api/models/unload')) {
+            if (!ROUTER_BASE) return send(res, 400, { error: 'model management needs a direct LLM_URL (router mode)' });
+            const { model = '' } = await readJson(req);
+            const known = (await routerModels(true)).models.some((m) => m.id === model);
+            if (!known) return send(res, 400, { error: 'unknown model' });
+            try {
+                const r = await routerPost(p === '/api/models/load' ? '/models/load' : '/models/unload', { model });
+                if (r.status === 400 && r.data && JSON.stringify(r.data).includes('already running')) {
+                    return send(res, 409, { error: 'model already running' });
+                }
+                if (r.status >= 400) {
+                    console.error(`router ${p} -> ${r.status}:`, JSON.stringify(r.data));
+                    return send(res, 502, { error: 'backend rejected the request' });
+                }
+                await routerModels(true); // a just-accepted load should show up on the next status poll
+                return send(res, 200, { accepted: true, model });
+            } catch (e) {
+                console.error(`router ${p} failed:`, e.message);
+                return send(res, 502, { error: 'backend offline' });
+            }
+        }
+
+        if (req.method === 'GET' && p === '/api/models/sse') {
+            if (!ROUTER_BASE) return send(res, 400, { error: 'model management needs a direct LLM_URL (router mode)' });
+            const signal = abortOnClose(res);
+            let up;
+            try {
+                up = await fetch(`${ROUTER_BASE}/models/sse`, { signal, headers: { Accept: 'text/event-stream' } });
+            } catch (e) {
+                console.error('router sse failed:', e.message);
+                return send(res, 502, { error: 'backend offline' });
+            }
+            if (!up.ok || !up.body) return send(res, 502, { error: 'sse unavailable' });
+            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+            try {
+                for await (const chunk of up.body) {
+                    if (res.writableEnded) break;
+                    res.write(chunk);
+                }
+            } catch (e) {
+                if (e.name !== 'AbortError') console.error('router sse stream ended:', e.message);
+            }
+            return res.end();
+        }
+
         send(res, 404, { error: 'not found' });
     } catch (e) {
         if (e.name === 'AbortError') return;
         // Full detail (including upstream host/status) only ever reaches the server log.
         console.error(e.detail || e);
-        if (!res.headersSent) send(res, e.status || 500, { error: e.status === 413 ? 'request body too large' : 'internal error' });
+        if (!res.headersSent) {
+            // 400 messages are ours and safe to show (e.g. "unknown model"); anything else stays generic.
+            const msg = e.status === 413 ? 'request body too large' : e.status === 400 ? e.message : 'internal error';
+            send(res, e.status || 500, { error: msg });
+        }
     }
 });
 

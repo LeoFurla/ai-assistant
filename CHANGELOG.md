@@ -2,7 +2,17 @@
 
 All notable changes to the AI Assistant are documented here.
 
-## [0.4.1] - 2026-07-27
+## [0.5.0] - 2026-11-29
+
+### Added
+- **Explicit model loading (Model card):** a model dropdown (all models discovered by the llama.cpp router, with ctx-size/vision badges), **Load model** and **Unload** buttons, a progress bar fed by the router's SSE stream (with polling fallback and a 180 s timeout that names the likely OOM/strata conflict), and a status pill covering `backend offline` / `none loaded` / `loading …%` / `loaded` / `failed (exit code)`; while the first status request is still pending, the pill and card show a looping `. .. ...` placeholder.
+- New proxy routes `GET /api/models`, `POST /api/models/load|unload`, `GET /api/models/sse` (llama.cpp router API; model ids are whitelist-validated before forwarding). Requires direct `LLM_URL` (router mode); with Open WebUI routing the card shows "management unavailable".
+
+### Changed
+- **One selected model for everything:** autocomplete, plugin matching, feature check and translations now all run on the model selected in the UI (`FEATURE_MODEL` removed; `LLM_MODEL` is only the default selection).
+- Page-load warm-up is gated behind an `AUTO_WARM` constant in `server.js` and `index.html` (default off — loading is explicit now).
+
+## [0.4.1] - 2026-11-29
 
 ### Fixed
 - **Request body cap:** POST bodies larger than `MAX_BODY_BYTES` (default 64 KB) are rejected with 413 instead of being buffered without limit (memory DoS guard).
