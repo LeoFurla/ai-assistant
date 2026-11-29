@@ -6,12 +6,12 @@ A self-hosted AI assistant for the **ACRIS plugin ecosystem** (Shopware 6). One 
 
 | Layer | Tech |
 |---|---|
-| Backend | Node 20+, bare `node:http` — **no npm dependencies** |
+| Backend | Node 22 (engines `>=20`), bare `node:http` — **no npm dependencies** |
 | Frontend | Single `public/index.html` (vanilla JS, no framework) |
 | LLM | Local llama.cpp router (`llama-backend`) via an OpenAI-compatible endpoint, e.g. Qwen3.5-9B; Open WebUI only as an optional chat router |
 | Knowledge base | Local BM25 keyword index built in-process from `catalog/` — bilingual documents (German JSON catalog enriched with the TSV's English summaries/keywords), no external service, no seeding |
 | Data | `catalog/` — ACRIS plugin catalog (`acris-plugins.json`), feature matrix (`acris-features.tsv`, scraped from acris.at + Shopware Store), company profile (`acris-company.txt`) — the single source of truth for both the knowledge base and the feature check |
-| Deploy | Docker (Compose), `node:20-alpine`, on the external `ai` docker network |
+| Deploy | Docker (Compose), `node:22-alpine`, on the external `ai` docker network |
 
 ## Features
 
@@ -27,7 +27,7 @@ A self-hosted AI assistant for the **ACRIS plugin ecosystem** (Shopware 6). One 
 server.js         The entire backend (HTTP routes, OWUI client, KB, retrieval, prompts)
 public/index.html Single-page UI
 catalog/          ACRIS plugin data (JSON catalog, TSV feature matrix, company profile)
-compose.yml       node:20-alpine container, env_file .env, on the external "ai" network
+compose.yml       node:22-alpine container; mounts only server.js/public/catalog read-only; env_file .env; external "ai" network
 .env.example      Required env vars (copy to .env)
 ```
 
@@ -62,5 +62,6 @@ compose.yml       node:20-alpine container, env_file .env, on the external "ai" 
 - No npm dependencies — `package.json` exists only for tooling metadata; there is nothing to `npm install`.
 - The knowledge base is a BM25 index built in memory from `catalog/` on first use — the catalog folder is the single source of truth. Edit the files, restart the container. Plugin matching additionally asks the LLM to rewrite the requirement into bilingual keyword phrases, so English queries match the German catalog entries (the keyword-world equivalent of semantic search).
 - When `LLM_URL` is not set, the server keeps the Open WebUI session token in memory and renews it on 401s.
-- `.env` is gitignored and contains live credentials — never commit it.
-- The app itself has no auth; keep it on a trusted network (e.g. Tailscale).
+- `.env` is gitignored and contains live credentials — never commit it. It is also deliberately **not** mounted into the container (only `server.js`, `public/` and `catalog/` are, read-only); the app gets its config via `env_file`.
+- **Hardening (0.4.1):** POST bodies over `MAX_BODY_BYTES` are rejected with 413; API errors are generic (`internal error`) while full upstream detail stays in the server log (`docker logs`).
+- The app itself has no auth and currently publishes port `8091` on all interfaces (`0.0.0.0`) — keep it on a trusted network (e.g. Tailscale), or restrict reachability by publishing as `127.0.0.1:8091` and fronting it with Tailscale Serve.
